@@ -1,0 +1,19 @@
+{
+  "page_name": "leboncoin",
+  "refresh_button": {
+    "x": 1599,
+    "y": 755
+  },
+  "screenshot_area": {
+    "x": 419,
+    "y": 1552,
+    "width": 759,
+    "height": 161
+  },
+  "listing_area": {
+    "x": 450,
+    "y": 1284,
+    "width": 636,
+    "height": 197
+  }
+}
