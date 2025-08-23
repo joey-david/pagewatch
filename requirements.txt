@@ -2,3 +2,8 @@ opencv-python
 numpy
 pyautogui
 playsound
+python-dotenv
+pyperclip
+requests
+pytesseract
+pynput

@@ -1,0 +1,4 @@
+.venv
+pages/**
+dist_test.py
+.env
