@@ -1,586 +1,731 @@
 #!/usr/bin/env python3
 """
-Simple refresh Monitor
-Simplified apartment monitoring script with multi-page support
+HTML-based page monitor for new LeBonCoin posts.
 """
 
-import cv2
-import numpy as np
-import pyautogui
-import time
-import random
-import os
-import json
-import sys
 import argparse
-from typing import Tuple, Optional
-import playsound
-from pytesseract import image_to_string
-import requests
-from dotenv import load_dotenv
-import pyperclip
-import fcntl  # For file locking
+import fcntl
+import json
+import os
+import random
+import re
+import sys
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
-# Load environment variables
+VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+if os.path.isdir(VENDOR_DIR) and VENDOR_DIR not in sys.path:
+    sys.path.insert(0, VENDOR_DIR)
+
+import requests
+from bs4 import BeautifulSoup, Tag
+from dotenv import load_dotenv
+
+try:
+    import playsound
+except ImportError:
+    playsound = None
+
 load_dotenv()
 
-# Global lock file path
 GLOBAL_LOCK_FILE = "/tmp/pagewatch_listing_lock"
+DEFAULT_POLL_SECONDS = 25
+DEFAULT_REQUEST_TIMEOUT = 20
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+)
+LISTING_URL_RE = re.compile(r"https?://www\.leboncoin\.fr/ad/[^/\s?#]+/(\d+)")
+DATE_KEYWORDS = (
+    "aujourd",
+    "hier",
+    "lundi",
+    "mardi",
+    "mercredi",
+    "jeudi",
+    "vendredi",
+    "samedi",
+    "dimanche",
+)
+PROPERTY_KEYWORDS = (
+    "appartement",
+    "studio",
+    "maison",
+    "chambre",
+    "loft",
+    "duplex",
+    "pièce",
+    "pieces",
+    "meubl",
+    "m²",
+    "m2",
+    "surface",
+)
+IGNORE_MARKERS = (
+    "sponsorisé",
+    "sponsorise",
+    "annonce à la une",
+    "à la une",
+    "a la une",
+    "voir toutes ses annonces",
+    "ignorer le carrousel",
+    "déposer une annonce",
+    "mes recherches",
+    "favoris",
+    "messages",
+    "boutique",
+)
+NOISE_CHUNKS = {
+    "image",
+    "logo",
+    "carte",
+    "pro",
+    "meublé",
+    "meublée",
+}
+
+
+@dataclass
+class ListingPost:
+    post_id: str
+    url: str
+    title: str
+    summary: str
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
 
 def acquire_listing_lock(timeout: int = 30) -> Optional[int]:
-    """
-    Acquire a global lock for listing processing.
-    Returns file descriptor if successful, None if timeout.
-    """
+    """Acquire a global lock so only one instance sends alerts at a time."""
     try:
-        # Create lock file if it doesn't exist
-        lock_fd = os.open(GLOBAL_LOCK_FILE, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o666)
-        
-        # Try to acquire exclusive lock with timeout
+        lock_fd = os.open(
+            GLOBAL_LOCK_FILE,
+            os.O_CREAT | os.O_WRONLY | os.O_TRUNC,
+            0o666,
+        )
         start_time = time.time()
         while time.time() - start_time < timeout:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                # Write current process info to lock file
                 os.write(lock_fd, f"{os.getpid()}:{time.time()}\n".encode())
-                print("🔒 Acquired listing processing lock")
+                print("Acquired listing processing lock")
                 return lock_fd
             except BlockingIOError:
-                print("⏳ Waiting for other instance to finish listing processing...")
+                print("Waiting for another instance to finish notifications...")
                 time.sleep(0.5)
-                continue
-        
-        # Timeout reached
+
         os.close(lock_fd)
-        print("⚠️ Timeout waiting for listing lock")
+        print("Timed out waiting for listing lock")
         return None
-        
-    except Exception as e:
-        print(f"✗ Error acquiring lock: {e}")
+    except Exception as exc:
+        print(f"Error acquiring lock: {exc}")
         return None
+
 
 def release_listing_lock(lock_fd: int):
     """Release the global listing lock."""
     try:
-        if lock_fd is not None:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            os.close(lock_fd)
-            # Clean up lock file
-            try:
-                os.unlink(GLOBAL_LOCK_FILE)
-            except FileNotFoundError:
-                pass
-            print("🔓 Released listing processing lock")
-    except Exception as e:
-        print(f"✗ Error releasing lock: {e}")
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+        try:
+            os.unlink(GLOBAL_LOCK_FILE)
+        except FileNotFoundError:
+            pass
+        print("Released listing processing lock")
+    except Exception as exc:
+        print(f"Error releasing lock: {exc}")
+
 
 def get_page_folder(page_name: str) -> str:
     return os.path.join("pages", page_name)
 
+
 def get_config_file(page_name: str) -> str:
     return os.path.join(get_page_folder(page_name), "config.json")
 
-def get_temp_image_path(page_name: str) -> str:
-    return os.path.join(get_page_folder(page_name), "temp.png")
 
-def get_log_file(page_name: str) -> str:
-    return os.path.join(get_page_folder(page_name), "monitor.log")
+def get_state_file(page_name: str) -> str:
+    return os.path.join(get_page_folder(page_name), "state.json")
 
-def ensure_page_folder(page_name: str):
+
+def ensure_page_folder(page_name: str) -> str:
     folder = get_page_folder(page_name)
     os.makedirs(folder, exist_ok=True)
     return folder
 
-def save_config(page_name: str, refresh_pos: Tuple[int, int], screenshot_area: Tuple[int, int, int, int], listing_area: Tuple[int, int, int, int] = (0, 0, 0, 0), opener: bool = False, wait_on_load: int = 5):
-    """Save configuration to JSON file for a specific page"""
+
+def save_config(
+    page_name: str,
+    monitor_url: str,
+    poll_seconds: int = DEFAULT_POLL_SECONDS,
+    request_timeout: int = DEFAULT_REQUEST_TIMEOUT,
+):
+    """Save configuration for a monitored page."""
     ensure_page_folder(page_name)
-    config_file = get_config_file(page_name)
-    
     config = {
         "page_name": page_name,
-        "refresh_button": {"x": refresh_pos[0], "y": refresh_pos[1]},
-        "screenshot_area": {
-            "x": screenshot_area[0],
-            "y": screenshot_area[1], 
-            "width": screenshot_area[2],
-            "height": screenshot_area[3]
-        },
-        "listing_area": {
-            "x": listing_area[0],
-            "y": listing_area[1], 
-            "width": listing_area[2],
-            "height": listing_area[3]
-        },
-        "opener": opener,
-        "wait_on_load": wait_on_load
+        "monitor_mode": "html",
+        "monitor_url": monitor_url,
+        "poll_seconds": max(7, int(poll_seconds)),
+        "request_timeout": max(5, int(request_timeout)),
     }
-    
-    with open(config_file, 'w') as f:
-        json.dump(config, f, indent=2)
-    
-    print(f"✓ Configuration saved to {config_file}")
+    with open(get_config_file(page_name), "w", encoding="utf-8") as handle:
+        json.dump(config, handle, indent=2, ensure_ascii=False)
+    print(f"Saved configuration to {get_config_file(page_name)}")
 
-def load_config(page_name: str):
-    """Load configuration from JSON file for a specific page"""
+
+def load_config(page_name: str) -> Optional[Dict[str, Any]]:
+    """Load configuration. Legacy GUI configs are tolerated but need a URL."""
     config_file = get_config_file(page_name)
     if not os.path.exists(config_file):
         return None
-    
+
     try:
-        with open(config_file, 'r') as f:
-            config = json.load(f)
-        
-        refresh_pos = (config["refresh_button"]["x"], config["refresh_button"]["y"])
-        screenshot_area = (
-            config["screenshot_area"]["x"],
-            config["screenshot_area"]["y"],
-            config["screenshot_area"]["width"],
-            config["screenshot_area"]["height"]
-        )
-        listing_area = (
-            config["listing_area"]["x"],
-            config["listing_area"]["y"],
-            config["listing_area"]["width"],
-            config["listing_area"]["height"]
-        )
-        opener = config.get("opener", False)
-        wait_on_load = config.get("wait_on_load", 5)
-        
-        return refresh_pos, screenshot_area, listing_area, opener, wait_on_load
-    
-    except Exception as e:
-        print(f"✗ Error loading config: {e}")
+        with open(config_file, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except Exception as exc:
+        print(f"Error loading config: {exc}")
         return None
 
-def wait_for_right_click(instruction: str) -> Tuple[int, int]:
-    """Wait for a right click and return the position"""
-    import pynput.mouse as mouse
-    
-    print(f"\n{instruction}")
-    print("👆 RIGHT-CLICK when your mouse is in the correct position...")
-    print("   (Take your time, no rush!)")
-    
-    click_position = None
-    
-    def on_click(x, y, button, pressed):
-        nonlocal click_position
-        if button == mouse.Button.right and pressed:
-            click_position = (int(x), int(y))
-            return False  # Stop listener
-    
-    # Start mouse listener
-    with mouse.Listener(on_click=on_click) as listener:
-        listener.join()
-    
-    # Ensure we have a valid position
-    if click_position is None:
-        raise RuntimeError("Failed to capture click position")
-    
-    return click_position
+    return {
+        "page_name": page_name,
+        "monitor_mode": raw.get("monitor_mode", "html"),
+        "monitor_url": raw.get("monitor_url"),
+        "poll_seconds": max(7, int(raw.get("poll_seconds", DEFAULT_POLL_SECONDS))),
+        "request_timeout": max(
+            5,
+            int(raw.get("request_timeout", DEFAULT_REQUEST_TIMEOUT)),
+        ),
+    }
 
-def setup_mode(page_name: str):
-    """Interactive setup mode to define positions for a specific page"""
-    input("Press Enter when ready to start setup...")
-    
-    # Step 0: Check if page is an opener
+
+def load_state(page_name: str) -> Dict[str, Any]:
+    state_file = get_state_file(page_name)
+    if not os.path.exists(state_file):
+        return {"known_post_ids": [], "posts": {}, "last_checked_at": None}
+
     try:
-        wait_on_load = int(input("\nEnter wait time after refresh (in seconds, default 5): ").strip())
+        with open(state_file, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+        state.setdefault("known_post_ids", [])
+        state.setdefault("posts", {})
+        state.setdefault("last_checked_at", None)
+        return state
+    except Exception as exc:
+        print(f"Error loading state: {exc}")
+        return {"known_post_ids": [], "posts": {}, "last_checked_at": None}
+
+
+def save_state(page_name: str, posts: List[ListingPost], known_post_ids: Iterable[str]):
+    payload = {
+        "known_post_ids": sorted(set(known_post_ids)),
+        "posts": {post.post_id: asdict(post) for post in posts},
+        "last_checked_at": utc_now_iso(),
+    }
+    with open(get_state_file(page_name), "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, ensure_ascii=False)
+
+
+def setup_mode(page_name: str, monitor_url: Optional[str]):
+    """Interactive setup for URL-based monitoring."""
+    url = (monitor_url or input("Target URL to monitor: ").strip())
+    if not url:
+        raise ValueError("A monitor URL is required.")
+
+    try:
+        poll_seconds = int(
+            input(f"Polling interval in seconds [{DEFAULT_POLL_SECONDS}]: ").strip()
+            or DEFAULT_POLL_SECONDS
+        )
     except ValueError:
-        print("⚠️ Invalid input. Using default wait time of 5 seconds.")
-        wait_on_load = 5
-    is_opener = input("Is this page an opener (opens listings in new windows)? (y/N): ").strip().lower() == 'y'
-    
-    # Step 1: Refresh button
-    refresh_pos = wait_for_right_click("1️⃣  Position your mouse on the REFRESH BUTTON")
-    print(f"✓ Refresh button position: {refresh_pos}")
-    
-    # Step 2: Top-left corner
-    mp_top_left = wait_for_right_click("2️⃣  Position your mouse on the TOP-LEFT corner of the listings area")
-    print(f"✓ Top-left corner: {mp_top_left}")
-    
-    # Step 3: Bottom-right corner
-    mp_bottom_right = wait_for_right_click("3️⃣  Position your mouse on the BOTTOM-RIGHT corner of the listings area")
-    print(f"✓ Bottom-right corner: {mp_bottom_right}")
-    
-        # Calculate screenshot area
-    mp_screenshot_area = (
-        mp_top_left[0],
-        mp_top_left[1],
-        mp_bottom_right[0] - mp_top_left[0],  # width
-        mp_bottom_right[1] - mp_top_left[1]   # height
-    )
-    
-    listing_screenshot_area = (0, 0, 0, 0)
-    
-    if not is_opener:
-        # Step 4: listing page area
-        print("\n📋 Now open a listing in your browser, then:\n")
-        listing_top_left = wait_for_right_click("4️⃣  Position your mouse on the TOP-LEFT corner of the listing content area")
-        print(f"✓ Listing page top-left corner: {listing_top_left}")
-        
-        listing_bottom_right = wait_for_right_click("5️⃣  Position your mouse on the BOTTOM-RIGHT corner of the listing content area")
-        print(f"✓ Listing page bottom-right corner: {listing_bottom_right}")
-        
-        # Calculate listing area
-        listing_screenshot_area = (
-            listing_top_left[0],
-            listing_top_left[1],
-            listing_bottom_right[0] - listing_top_left[0],  # width
-            listing_bottom_right[1] - listing_top_left[1]   # height
-        )
-    
-    save_config(page_name, refresh_pos, mp_screenshot_area, listing_screenshot_area, is_opener, wait_on_load)
-    
-    print(f"\n✅ Setup complete for page '{page_name}'!")
-    print(f"Run the script normally to start monitoring: python refresh_monitor.py -p {page_name}")
+        poll_seconds = DEFAULT_POLL_SECONDS
 
-def find_and_click_refresh(refresh_pos: Optional[Tuple[int, int]] = None):
-    """Find and click the refresh button using saved position"""
     try:
-        if refresh_pos:
-            # Use saved position
-            pyautogui.click(refresh_pos[0], refresh_pos[1])
-            return True
-        else:
-            # Fallback: use F5
-            print("! No refresh position configured, using F5")
-            pyautogui.press('f5')
-            return True
-    except Exception as e:
-        print(f"✗ Error clicking refresh: {e}")
+        request_timeout = int(
+            input(f"HTTP timeout in seconds [{DEFAULT_REQUEST_TIMEOUT}]: ").strip()
+            or DEFAULT_REQUEST_TIMEOUT
+        )
+    except ValueError:
+        request_timeout = DEFAULT_REQUEST_TIMEOUT
+
+    save_config(page_name, url, poll_seconds=poll_seconds, request_timeout=request_timeout)
+    print(f"Setup complete for page '{page_name}'.")
+    print(f"Start monitoring with: python refresh_monitor.py -p {page_name}")
+
+
+def normalize_space(value: str) -> str:
+    return re.sub(r"\s+", " ", value or "").strip()
+
+
+def normalize_url(raw_url: str, base_url: str) -> str:
+    absolute = urljoin(base_url, raw_url)
+    parts = urlsplit(absolute)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+
+
+def is_probable_listing_url(url: str) -> bool:
+    return bool(LISTING_URL_RE.search(url))
+
+
+def extract_post_id(url: str) -> str:
+    match = LISTING_URL_RE.search(url)
+    return match.group(1) if match else url
+
+
+def is_excluded_text(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in IGNORE_MARKERS)
+
+
+def looks_like_real_listing(text: str) -> bool:
+    lowered = text.lower()
+    if is_excluded_text(lowered):
         return False
 
-def take_screenshot_area(x: int, y: int, width: int, height: int) -> Optional[np.ndarray]:
-    """Take screenshot of specific area"""
-    try:
-        screenshot = pyautogui.screenshot(region=(x, y, width, height))
-        screenshot_np = np.array(screenshot)
-        screenshot_bgr = cv2.cvtColor(screenshot_np, cv2.COLOR_RGB2BGR)
-        return screenshot_bgr
-    
-    except Exception as e:
-        print(f"✗ Error taking screenshot: {e}")
-        return None
+    score = 0
+    if "€" in text or "prix" in lowered:
+        score += 2
+    if re.search(r"\b\d+(?:[.,]\d+)?\s*m(?:²|2)\b", lowered):
+        score += 1
+    if any(keyword in lowered for keyword in PROPERTY_KEYWORDS):
+        score += 1
+    if any(keyword in lowered for keyword in DATE_KEYWORDS):
+        score += 1
+    if re.search(r"\b75\d{3}\b", lowered):
+        score += 1
+    return score >= 3
 
-def are_images_similar(current_screenshot: np.ndarray, temp_path: str, similarity_threshold: float = 0.98) -> bool:
-    """
-    Aggressively compare screenshots with position-sensitive pixel analysis
-    Returns True if images are similar enough
-    """
-    try:
-        # Load the previous image
-        previous_img = cv2.imread(temp_path)
-        
-        if previous_img is None:
-            print("! Could not load previous image")
-            return False
-        
-        # Ensure both images are the same size
-        if current_screenshot.shape != previous_img.shape:
-            print("! Images have different dimensions")
-            return False
-        
-        # Convert to grayscale for comparison
-        current_gray = cv2.cvtColor(current_screenshot, cv2.COLOR_BGR2GRAY)
-        previous_gray = cv2.cvtColor(previous_img, cv2.COLOR_BGR2GRAY)
-        
-        # Method 1: Pixel-perfect difference counting
-        # Find pixels that differ by more than a small threshold
-        pixel_diff = np.abs(current_gray.astype(np.int16) - previous_gray.astype(np.int16))
-        significant_changes = pixel_diff > 10  # Pixels that changed by more than 10 intensity levels
-        
-        total_pixels = current_gray.shape[0] * current_gray.shape[1]
-        changed_pixels = np.sum(significant_changes)
-        pixel_similarity = 1 - (changed_pixels / total_pixels)
-        
-        h, w = current_gray.shape
-        grid_size = 8  # 8x8 grid
-        section_h, section_w = h // grid_size, w // grid_size
-        
-        histogram_differences = []
-        
-        for i in range(grid_size):
-            for j in range(grid_size):
-                y1, y2 = i * section_h, (i + 1) * section_h
-                x1, x2 = j * section_w, (j + 1) * section_w
-                
-                # Extract sections
-                current_section = current_gray[y1:y2, x1:x2]
-                previous_section = previous_gray[y1:y2, x1:x2]
-                
-                # Calculate histograms
-                current_hist = cv2.calcHist([current_section], [0], None, [256], [0, 256])
-                previous_hist = cv2.calcHist([previous_section], [0], None, [256], [0, 256])
-                
-                # Compare histograms using correlation
-                correlation = cv2.compareHist(current_hist, previous_hist, cv2.HISTCMP_CORREL)
-                histogram_differences.append(correlation)
-        
-        histogram_similarity = np.mean(histogram_differences)
-        
-        # Method 3: Edge detection comparison (sensitive to structural changes)
-        current_edges = cv2.Canny(current_gray, 50, 150)
-        previous_edges = cv2.Canny(previous_gray, 50, 150)
-        
-        edge_diff = np.abs(current_edges.astype(np.int16) - previous_edges.astype(np.int16))
-        edge_changes = np.sum(edge_diff > 0)
-        edge_similarity = 1 - (edge_changes / total_pixels)
-        
-        combined_similarity = (
-            0.5 * pixel_similarity +      # 50% weight on pixel-perfect comparison
-            0.3 * histogram_similarity +   # 30% weight on histogram comparison
-            0.2 * edge_similarity          # 20% weight on edge comparison
+
+def is_generic_title(title: str) -> bool:
+    cleaned = normalize_space(title)
+    lowered = cleaned.lower()
+    if not cleaned:
+        return True
+    if lowered in {"à la une", "a la une", "nouvelle annonce"}:
+        return True
+    if "prix:" in lowered:
+        return True
+    if re.fullmatch(r"[\d\s,.€]+", cleaned):
+        return True
+    return False
+
+
+def extract_text_chunks(container: Tag) -> List[str]:
+    chunks: List[str] = []
+    for chunk in container.stripped_strings:
+        cleaned = normalize_space(chunk)
+        if not cleaned:
+            continue
+        if cleaned.lower() in NOISE_CHUNKS:
+            continue
+        if chunks and cleaned == chunks[-1]:
+            continue
+        chunks.append(cleaned)
+    return chunks
+
+
+def find_listing_container(anchor: Tag) -> Tag:
+    candidate: Optional[Tag] = None
+    for parent in [anchor, *anchor.parents]:
+        if not isinstance(parent, Tag):
+            continue
+        if parent.name in {"article", "li", "section"}:
+            return parent
+        if parent.name in {"div", "main"}:
+            text = normalize_space(parent.get_text(" ", strip=True))
+            if 40 <= len(text) <= 900:
+                candidate = parent
+                break
+    return candidate or anchor
+
+
+def build_summary(chunks: List[str], title: str) -> str:
+    useful = [chunk for chunk in chunks if chunk != title]
+    if not useful:
+        return ""
+    return " | ".join(useful[:4])[:280]
+
+
+def pick_best_title(anchor_title: str, chunks: List[str]) -> str:
+    anchor_title = normalize_space(anchor_title)
+    if not is_generic_title(anchor_title):
+        return anchor_title
+
+    for chunk in chunks:
+        lowered = chunk.lower()
+        if is_generic_title(chunk):
+            continue
+        if lowered.startswith("prix:"):
+            continue
+        if lowered in IGNORE_MARKERS:
+            continue
+        return chunk
+
+    return anchor_title or "Nouvelle annonce"
+
+
+def traverse_json(node: Any) -> Iterable[Dict[str, Any]]:
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from traverse_json(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from traverse_json(item)
+
+
+def summarize_structured_listing(data: Dict[str, Any]) -> str:
+    parts: List[str] = []
+
+    offers = data.get("offers")
+    if isinstance(offers, dict):
+        price = offers.get("price")
+        currency = offers.get("priceCurrency")
+        if price:
+            parts.append(f"{price} {currency or 'EUR'}")
+
+    address = data.get("address")
+    if isinstance(address, dict):
+        locality = normalize_space(
+            " ".join(
+                str(address.get(key, ""))
+                for key in ("streetAddress", "postalCode", "addressLocality")
+            )
         )
-        
-        if (changed_pixels / total_pixels) > 0.05:
-            print(f"📊 Changed pixels: {changed_pixels}/{total_pixels} ({100*changed_pixels/total_pixels:.2f}%)")
-        
-        return bool(combined_similarity >= similarity_threshold)
-        
-    except Exception as e:
-        print(f"✗ Error comparing images: {e}")
-        return False
+        if locality:
+            parts.append(locality)
+
+    if data.get("datePublished"):
+        parts.append(str(data["datePublished"]))
+
+    return " | ".join(parts[:3])
+
+
+def extract_posts_from_json_ld(soup: BeautifulSoup, base_url: str) -> List[ListingPost]:
+    posts: Dict[str, ListingPost] = {}
+
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw = script.string or script.get_text()
+        raw = raw.strip()
+        if not raw:
+            continue
+
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+
+        for item in traverse_json(payload):
+            raw_url = item.get("url")
+            if not raw_url:
+                continue
+
+            url = normalize_url(str(raw_url), base_url)
+            if not is_probable_listing_url(url):
+                continue
+
+            post_id = extract_post_id(url)
+            title = normalize_space(
+                str(item.get("name") or item.get("headline") or "Nouvelle annonce")
+            )
+            if not title:
+                title = "Nouvelle annonce"
+            summary = summarize_structured_listing(item)
+            if is_excluded_text(f"{title} {summary}"):
+                continue
+
+            posts.setdefault(
+                post_id,
+                ListingPost(
+                    post_id=post_id,
+                    url=url,
+                    title=title,
+                    summary=summary,
+                ),
+            )
+
+    return list(posts.values())
+
+
+def extract_posts_from_dom(soup: BeautifulSoup, base_url: str) -> List[ListingPost]:
+    posts: Dict[str, ListingPost] = {}
+
+    for anchor in soup.find_all("a", href=True):
+        url = normalize_url(anchor["href"], base_url)
+        if not is_probable_listing_url(url):
+            continue
+
+        container = find_listing_container(anchor)
+        container_text = normalize_space(container.get_text(" ", strip=True))
+        if not looks_like_real_listing(container_text):
+            continue
+
+        chunks = extract_text_chunks(container)
+        title = pick_best_title(anchor.get_text(" ", strip=True), chunks)
+
+        post_id = extract_post_id(url)
+        posts.setdefault(
+            post_id,
+            ListingPost(
+                post_id=post_id,
+                url=url,
+                title=title,
+                summary=build_summary(chunks, title),
+            ),
+        )
+
+    return list(posts.values())
+
+
+def extract_posts_from_html(html: str, base_url: str) -> List[ListingPost]:
+    soup = BeautifulSoup(html, "html.parser")
+    merged: Dict[str, ListingPost] = {}
+
+    for post in extract_posts_from_json_ld(soup, base_url):
+        merged[post.post_id] = post
+
+    for post in extract_posts_from_dom(soup, base_url):
+        existing = merged.get(post.post_id)
+        if not existing:
+            merged[post.post_id] = post
+        elif is_generic_title(existing.title) and not is_generic_title(post.title):
+            merged[post.post_id] = post
+        elif len(post.summary) > len(existing.summary):
+            merged[post.post_id] = post
+
+    return list(merged.values())
+
+
+def fetch_search_page(url: str, timeout: int) -> str:
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
+    response = requests.get(url, headers=headers, timeout=timeout)
+    response.raise_for_status()
+    return response.text
 
 
 def bot_message(message: str) -> bool:
-    """Send a message via Telegram bot"""
+    """Send a message via Telegram bot."""
     try:
-        bot_token = os.getenv('BOT_TOKEN')
-        chat_id = os.getenv('CHAT_ID')
-        
+        bot_token = os.getenv("BOT_TOKEN")
+        chat_id = os.getenv("CHAT_ID")
         if not bot_token or not chat_id:
-            print("⚠️ Bot token or chat ID not found in environment variables")
+            print("Bot token or chat ID not found in environment variables")
             return False
-        
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        payload = {"chat_id": chat_id, "text": message}
-        
-        response = requests.post(url, data=payload)
-        response_data = response.json()
-        
-        if response_data.get('ok'):
-            print(f"✓ Message sent to Telegram")
+
+        response = requests.post(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            data={"chat_id": chat_id, "text": message},
+            timeout=15,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("ok"):
+            print("Telegram message sent")
             return True
-        else:
-            print(f"✗ Failed to send Telegram message: {response_data}")
-            return False
-            
-    except Exception as e:
-        print(f"✗ Error sending Telegram message: {e}")
+
+        print(f"Failed to send Telegram message: {payload}")
+        return False
+    except Exception as exc:
+        print(f"Error sending Telegram message: {exc}")
         return False
 
 
+def format_notification(page_name: str, post: ListingPost) -> str:
+    parts = [
+        f"New post detected on {page_name}",
+        f"Title: {post.title}",
+    ]
+    if post.summary:
+        parts.append(f"Summary: {post.summary}")
+    parts.append(f"URL: {post.url}")
+    return "\n".join(parts)
 
-def handle_new_listing(page_name: str, topleft: Tuple[int, int] = (0,0), bottomright: Tuple[int, int] = (0,0),
-                       listing_top_left: Tuple[int, int] = (0,0), listing_bottom_right: Tuple[int, int] = (0,0),
-                       opener: bool = False):
-    """Handle detection of a new listing for a specific page"""
-    # Acquire global lock to prevent interference from other instances
+
+def handle_new_posts(page_name: str, new_posts: List[ListingPost]):
     lock_fd = acquire_listing_lock(timeout=30)
     if lock_fd is None:
-        print("❌ Could not acquire listing lock, skipping this detection")
+        print("Could not acquire notification lock, skipping this batch")
         return
-    
-    try:
-        # play a loud sound (we're on popos)
-        alert_file = "media/alert.mp3"
-        playsound.playsound(alert_file)
-        
-        # click on the middle of the screenshot area
-        mid_x = (topleft[0] + bottomright[0]) // 2
-        mid_y = (topleft[1] + bottomright[1]) // 2
-        pyautogui.click(mid_x, mid_y)
-        
-        #wait for the url to load to the adress bar
-        if opener:
-            time.sleep(3)
-        else:
-            time.sleep(0.35)
-        
-        # copy the link of the page (ctrl+l, ctrl+c, esc, esc)
-        pyautogui.keyDown('ctrl')
-        pyautogui.press('l')
-        pyautogui.press('c')
-        pyautogui.keyUp('ctrl')
-        pyautogui.press('esc')
-        pyautogui.press('esc')
-        print("🔗 Link copied to clipboard!")
-        url = pyperclip.paste()
-        notification_message = f"🏠 NEW LISTING DETECTED!\n\nURL: {url}"
-        
-        if opener:
-            # for safety, click once more to focus the page
-            pyautogui.keyDown('ctrl')
-            pyautogui.press('w')
-            pyautogui.keyUp('ctrl')
-        
-        else:
-            # take screenshot of the listing area
-            listing_screenshot = take_screenshot_area(
-                listing_top_left[0], listing_top_left[1],
-                listing_bottom_right[0] - listing_top_left[0],
-                listing_bottom_right[1] - listing_top_left[1]
-            )
-            # Perform OCR on the listing screenshot
-            try:
-                if listing_screenshot is not None:
-                    # Save the listing screenshot for reference
-                    listing_screenshot_path = os.path.join(get_page_folder(page_name), f"listing_{int(time.time())}.png")
-                    cv2.imwrite(listing_screenshot_path, listing_screenshot)
-                    
-                    gray_listing = cv2.cvtColor(listing_screenshot, cv2.COLOR_BGR2GRAY)
-                    ocr_result = image_to_string(gray_listing, lang='fra')
-                    notification_message += f"\n{ocr_result}"
-                    
-                else:
-                    print("✗ Failed to capture listing screenshot for OCR")
-                    
-            except Exception as e:
-                print(f"✗ Error during OCR: {e}")
-        
-        try:
-            # Create notification message
-            bot_message(notification_message)
-            
-        except Exception as e:
-            print(f"✗ Error sending Telegram notification: {e}")
-            
-    finally:
-        # Always release the lock, even if an error occurred
-        release_listing_lock(lock_fd)
-    
 
-def main(page_name: str):
-    """Main monitoring loop for a specific page"""
-    
-    config = load_config(page_name)
-    if not config:
-        print(f"❌ No configuration found for page '{page_name}'!")
-        print(f"Run with --setup to configure the monitor first:")
-        print(f"   python refresh_monitor.py -p {page_name} --setup")
-        return
-    
-    refresh_pos, mp_screenshot_area, listing_screenshot_area, opener, wait_on_load = config
-    SCREENSHOT_X, SCREENSHOT_Y, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT = mp_screenshot_area
-    LISTING_X, LISTING_Y, LISTING_WIDTH, LISTING_HEIGHT = listing_screenshot_area
-    
-    SIMILARITY_THRESHOLD = 0.99  # How similar images need to be (0.0 to 1.0)
-    TEMP_IMAGE_PATH = get_temp_image_path(page_name)
-    
-    print(f"🔎 Starting monitor for page: {page_name}")
-    cycle_count = 0
-    
     try:
-        while True:
-            cycle_count += 1
-            loop_text = f"🔄 Cycle #{cycle_count} [{page_name}]"
-            
-            # Step 1: Click refresh button
-            if not find_and_click_refresh(refresh_pos):
-                print("⚠️  Failed to refresh, continuing anyway...")
-            time.sleep(wait_on_load)
-            
-            # Step 3: Take screenshot of specific area
-            current_screenshot = take_screenshot_area(
-                SCREENSHOT_X, SCREENSHOT_Y, 
-                SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT
-            )
-            
-            if current_screenshot is None:
-                print("✗ Failed to take screenshot, skipping this cycle")
-                continue
-            
-            # Step 4: Compare with previous screenshot
-            if not os.path.exists(TEMP_IMAGE_PATH):
-                print(f"📁 {TEMP_IMAGE_PATH} doesn't exist, creating it...")
-                cv2.imwrite(TEMP_IMAGE_PATH, current_screenshot)
-                print(f"✓ Saved first screenshot as {TEMP_IMAGE_PATH}")
-            else:
-                # Compare images
-                if not are_images_similar(current_screenshot, TEMP_IMAGE_PATH, SIMILARITY_THRESHOLD):
-                    print("🆕 DISSIMILAR - Possible new listing detected!")
-                    handle_new_listing(
-                        page_name,
-                        (SCREENSHOT_X, SCREENSHOT_Y),
-                        (SCREENSHOT_X + SCREENSHOT_WIDTH, SCREENSHOT_Y + SCREENSHOT_HEIGHT),
-                        (LISTING_X, LISTING_Y),
-                        (LISTING_X + LISTING_WIDTH, LISTING_Y + LISTING_HEIGHT),
-                        opener
-                    )
-                
-                # Save current screenshot as new temp.png
-                cv2.imwrite(TEMP_IMAGE_PATH, current_screenshot)
-            
-            # Wait for next cycle (25-35 seconds with random variation)
-            wait_time = max(7, 20 + sum(np.random.normal(0, 3) for _ in range(10)) / 10 + np.random.uniform(-5, 5))
-            print(loop_text + f", waiting {wait_time:.1f} seconds until next check...")
-            time.sleep(wait_time)
-            
-    except KeyboardInterrupt:
-        print(f"\n🛑 Monitoring stopped by user for page '{page_name}'")
-        print(f"📊 Completed {cycle_count} monitoring cycles")
-    except Exception as e:
-        print(f"\n💥 Unexpected error: {e}")
+        if playsound is not None:
+            playsound.playsound("media/alert.mp3")
+        else:
+            print("playsound is not installed; skipping audio alert")
+        for post in new_posts:
+            print(f"New post: {post.title} -> {post.url}")
+            bot_message(format_notification(page_name, post))
+    finally:
+        release_listing_lock(lock_fd)
+
+
+def randomized_wait(base_seconds: int) -> float:
+    return max(7.0, base_seconds + random.uniform(-5.0, 5.0))
+
+
+def resolve_runtime_config(
+    page_name: str,
+    url_override: Optional[str],
+    poll_override: Optional[int],
+    timeout_override: Optional[int],
+) -> Dict[str, Any]:
+    config = load_config(page_name) or {}
+    if url_override:
+        config["monitor_url"] = url_override
+    if poll_override is not None:
+        config["poll_seconds"] = max(7, poll_override)
+    if timeout_override is not None:
+        config["request_timeout"] = max(5, timeout_override)
+
+    if not config.get("monitor_url"):
+        raise ValueError(
+            "No monitor URL configured. Run with --setup or pass --url once."
+        )
+
+    config.setdefault("poll_seconds", DEFAULT_POLL_SECONDS)
+    config.setdefault("request_timeout", DEFAULT_REQUEST_TIMEOUT)
+
+    if url_override or poll_override is not None or timeout_override is not None:
+        save_config(
+            page_name,
+            config["monitor_url"],
+            poll_seconds=config["poll_seconds"],
+            request_timeout=config["request_timeout"],
+        )
+
+    return config
+
+
+def run_single_check(page_name: str, config: Dict[str, Any], baseline_if_empty: bool) -> List[ListingPost]:
+    html = fetch_search_page(config["monitor_url"], timeout=config["request_timeout"])
+    posts = extract_posts_from_html(html, config["monitor_url"])
+    if not posts:
+        raise RuntimeError("No listing posts were detected in the fetched HTML.")
+
+    state = load_state(page_name)
+    known_post_ids = set(state["known_post_ids"])
+
+    if baseline_if_empty and not known_post_ids:
+        known_post_ids.update(post.post_id for post in posts)
+        save_state(page_name, posts, known_post_ids)
+        print(f"Initialized baseline with {len(posts)} posts for '{page_name}'")
+        return []
+
+    new_posts = [post for post in posts if post.post_id not in known_post_ids]
+    known_post_ids.update(post.post_id for post in posts)
+    save_state(page_name, posts, known_post_ids)
+    return new_posts
+
+
+def test_mode(page_name: str, config: Dict[str, Any]):
+    html = fetch_search_page(config["monitor_url"], timeout=config["request_timeout"])
+    posts = extract_posts_from_html(html, config["monitor_url"])
+    if not posts:
+        raise RuntimeError("No listing posts were detected in the fetched HTML.")
+
+    print(f"Detected {len(posts)} posts")
+    for post in posts[:10]:
+        print(f"- {post.post_id}: {post.title}")
+        print(f"  {post.url}")
+        if post.summary:
+            print(f"  {post.summary}")
+
+
+def main(page_name: str, url_override: Optional[str], poll_override: Optional[int], timeout_override: Optional[int]):
+    config = resolve_runtime_config(page_name, url_override, poll_override, timeout_override)
+    print(f"Monitoring {page_name}")
+    print(f"URL: {config['monitor_url']}")
+
+    cycle = 0
+    while True:
+        cycle += 1
+        try:
+            new_posts = run_single_check(page_name, config, baseline_if_empty=True)
+            print(f"Cycle #{cycle}: detected {len(new_posts)} new posts")
+            if new_posts:
+                handle_new_posts(page_name, new_posts)
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            print(f"Cycle #{cycle} failed: {exc}")
+
+        wait_time = randomized_wait(config["poll_seconds"])
+        print(f"Waiting {wait_time:.1f} seconds until next check...")
+        time.sleep(wait_time)
+
 
 def parse_arguments():
-    """Parse command line arguments"""
-    parser = argparse.ArgumentParser(description='LeBonCoin Monitor - Multi-page support')
-    parser.add_argument('-p', '--page', type=str, required=True, 
-                       help='Page name to monitor (creates separate config and folder)')
-    parser.add_argument('--setup', action='store_true', 
-                       help='Run setup mode to configure the page')
-    parser.add_argument('--test', action='store_true',
-                       help='Test the new listing detection for the page')
-    
+    parser = argparse.ArgumentParser(description="LeBonCoin HTML monitor")
+    parser.add_argument(
+        "-p",
+        "--page",
+        type=str,
+        required=True,
+        help="Page name to monitor (stores config/state under pages/<page>)",
+    )
+    parser.add_argument(
+        "--setup",
+        action="store_true",
+        help="Run URL-based setup for this page",
+    )
+    parser.add_argument(
+        "--test",
+        action="store_true",
+        help="Fetch once and print the posts detected in the HTML",
+    )
+    parser.add_argument(
+        "--url",
+        type=str,
+        help="Target search URL to monitor",
+    )
+    parser.add_argument(
+        "--poll-seconds",
+        type=int,
+        help=f"Polling interval override (default {DEFAULT_POLL_SECONDS})",
+    )
+    parser.add_argument(
+        "--request-timeout",
+        type=int,
+        help=f"HTTP timeout override (default {DEFAULT_REQUEST_TIMEOUT})",
+    )
     return parser.parse_args()
+
 
 if __name__ == "__main__":
     try:
         args = parse_arguments()
-        page_name = args.page
-        
         if args.setup:
-            setup_mode(page_name)
-        elif args.test:
-            config = load_config(page_name)
-            if not config:
-                print(f"❌ No configuration found for page '{page_name}'!")
-                print(f"Run with --setup to configure the monitor first:")
-                print(f"   python refresh_monitor.py -p {page_name} --setup")
-            else:
-                refresh_pos, mp_screenshot_area, listing_screenshot_area, opener, wait_on_load = config
-                SCREENSHOT_X, SCREENSHOT_Y, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT = mp_screenshot_area
-                LISTING_X, LISTING_Y, LISTING_WIDTH, LISTING_HEIGHT = listing_screenshot_area
-                handle_new_listing(
-                    page_name,
-                    (SCREENSHOT_X, SCREENSHOT_Y),
-                    (SCREENSHOT_X + SCREENSHOT_WIDTH, SCREENSHOT_Y + SCREENSHOT_HEIGHT),
-                    (LISTING_X, LISTING_Y),
-                    (LISTING_X + LISTING_WIDTH, LISTING_Y + LISTING_HEIGHT),
-                    opener
-                )
+            setup_mode(args.page, args.url)
         else:
-            # Check if configuration exists
-            config_file = get_config_file(page_name)
-            if not os.path.exists(config_file):
-                print(f"❌ No configuration found for page '{page_name}'!")
-                print("🔧 Running setup automatically...")
-                print()
-                setup_mode(page_name)
+            config = resolve_runtime_config(
+                args.page,
+                args.url,
+                args.poll_seconds,
+                args.request_timeout,
+            )
+            if args.test:
+                test_mode(args.page, config)
             else:
-                print(f"✅ Configuration found for page '{page_name}'.")
-                main(page_name)
-                
+                main(
+                    args.page,
+                    args.url,
+                    args.poll_seconds,
+                    args.request_timeout,
+                )
+    except KeyboardInterrupt:
+        print("\nMonitoring stopped by user")
     except SystemExit:
-        # Handle argparse help/error
-        print("\n📖 USAGE EXAMPLES:")
-        print("Setup a new page:")
-        print("   python refresh_monitor.py -p paris_17_apartments --setup")
-        print("\nStart monitoring a page:")
-        print("   python refresh_monitor.py -p paris_17_apartments")
-        print("\nTest detection for a page:")
-        print("   python refresh_monitor.py -p paris_17_apartments --test")
-        print("\n🔄 You can run multiple instances for different pages simultaneously!")
-    except Exception as e:
-        print(f"💥 Error: {e}")
-        print("Use --help for usage information")
+        raise
+    except Exception as exc:
+        print(f"Error: {exc}")

@@ -2,3 +2,4 @@
 pages/**
 dist_test.py
 .env
+__pycache__/
